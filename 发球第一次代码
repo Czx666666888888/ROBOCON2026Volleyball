@@ -1,0 +1,290 @@
+#include <unistd.h>
+#include <iostream>
+#include <cmath>
+#include <sys/select.h>
+#include "serialPort/SerialPort.h"
+#include "unitreeMotor/unitreeMotor.h"
+#include <chrono>
+
+// ─── 全局参数（可调） ───────────────────────────────────────────────
+namespace {
+    float g_init_q = 0.0f;
+
+    constexpr float kReadyOffset  = +4.0f;  // Ready = Init + 4（向后摆，正方向）
+    constexpr float kStrikeOffset = -9.4f;  // Strike = Ready - 9.4（向前击，负方向）
+
+    // Strike 参数
+    constexpr float kFollowThrough = 6.28f;  // 击球后随挥弧度（≈一圈），用于减速
+    constexpr float kT0Buffer      = 0.03f;  // 缓冲 30ms
+    constexpr float kT1Accel       = 0.15f;  // 加速段 150ms：q_ready → q_strike，全程加速
+    constexpr float kT2Decel       = 0.50f;  // 减速段 500ms：q_strike → q_end，缓慢减速
+
+    // 击球控制参数
+    constexpr float kStrikeKp  = 5.0f;
+    constexpr float kStrikeKd  = 0.15f;   // kd 适当减小，避免高速时速度误差产生过大力矩
+    constexpr float kStrikeTau = 3.0f;    // 加速段前馈力矩（Nm）
+
+    // ReturnToInit 时间
+    constexpr float kReturnTime = 3.0f;
+
+    // 控制周期
+    constexpr useconds_t kDt = 2000;  // 2ms
+}
+
+using Clock = std::chrono::steady_clock;
+
+// ──────────────────────────────────────────────────────────────────────
+// 辅助：初始化 cmd 为安全零值
+// ──────────────────────────────────────────────────────────────────────
+static void initCmd(MotorCmd& cmd, MotorData& data) {
+    cmd.motorType = MotorType::GO_M8010_6;
+    data.motorType = MotorType::GO_M8010_6;
+    cmd.id   = 0;
+    cmd.mode = queryMotorMode(MotorType::GO_M8010_6, MotorMode::FOC);
+    cmd.q = cmd.dq = cmd.kp = cmd.kd = cmd.tau = 0.0f;
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// 辅助：五次多项式平滑运动
+//   起止速度和加速度均为 0，中段自然有缓冲→加速→减速
+// ──────────────────────────────────────────────────────────────────────
+static bool smoothMove(SerialPort& serial,
+                       float q_start, float q_end,
+                       float duration,
+                       float kp, float kd,
+                       const char* label)
+{
+    MotorCmd cmd{};
+    MotorData data{};
+    initCmd(cmd, data);
+
+    const float D = q_end - q_start;
+    const float T = duration;
+
+    std::cout << "[" << label << "] " << q_start << " → " << q_end
+              << "  (T=" << T << "s)" << std::endl;
+
+    auto t0 = Clock::now();
+    while (true) {
+        float t = std::chrono::duration<float>(Clock::now() - t0).count();
+        bool done = (t >= T);
+        if (done) t = T;
+
+        // 五次多项式插值
+        float s   = t / T;
+        float h   = 10*s*s*s - 15*s*s*s*s + 6*s*s*s*s*s;
+        float dh  = (30*s*s - 60*s*s*s + 30*s*s*s*s) / T;
+        float ddh = (60*s - 180*s*s + 120*s*s*s) / (T * T);
+
+        cmd.q   = q_start + D * h;
+        cmd.dq  = D * dh;
+        cmd.kp  = kp;
+        cmd.kd  = kd;
+        cmd.tau = 0.05f * D * ddh;  // 轻微加速度前馈
+
+        if (!serial.sendRecv(&cmd, &data)) {
+            std::cerr << "[" << label << "] 通信失败" << std::endl;
+            return false;
+        }
+
+        if (done) break;
+        usleep(kDt);
+    }
+
+    std::cout << "[" << label << "] 完成，实际位置: " << data.q << std::endl;
+    return true;
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Init：读取当前实际位置保存为 g_init_q，不施加任何力矩
+// ──────────────────────────────────────────────────────────────────────
+bool Init_Motor(SerialPort& serial) {
+    MotorCmd cmd{};
+    MotorData data{};
+    initCmd(cmd, data);  // kp=kd=tau=q=dq=0，纯读位置
+
+    if (!serial.sendRecv(&cmd, &data)) {
+        std::cerr << "Init：读取电机位置失败" << std::endl;
+        return false;
+    }
+
+    g_init_q = data.q;
+    std::cout << "Init 完成，g_init_q = " << g_init_q << std::endl;
+    return true;
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Ready：平滑移动到 init - 4，到位后等待 S 键触发
+// ──────────────────────────────────────────────────────────────────────
+bool Ready(SerialPort& serial) {
+    // 先读当前实际位置（cmd 已全零，不施力）
+    MotorCmd cmd{};
+    MotorData data{};
+    initCmd(cmd, data);
+
+    if (!serial.sendRecv(&cmd, &data)) {
+        std::cerr << "Ready：读取当前位置失败" << std::endl;
+        return false;
+    }
+
+    const float q_ready = g_init_q + kReadyOffset;  // init - 4
+
+    // 五次多项式平滑运动到 ready（1.5s，低速平稳）
+    if (!smoothMove(serial, data.q, q_ready, 1.5f, 6.0f, 0.3f, "Ready")) {
+        return false;
+    }
+
+    std::cout << "已到达 Ready 位置 (" << q_ready
+              << ")，按 S 键触发发球..." << std::endl;
+
+    // 保持在 ready 位，等待 S 键
+    cmd.kp  = 6.0f;
+    cmd.kd  = 0.3f;
+    cmd.dq  = 0.0f;
+    cmd.tau = 0.0f;
+    while (true) {
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(STDIN_FILENO, &readfds);
+        timeval tv{0, 0};
+        if (select(STDIN_FILENO + 1, &readfds, nullptr, nullptr, &tv) > 0
+            && FD_ISSET(STDIN_FILENO, &readfds)) {
+            char c = 0;
+            if (read(STDIN_FILENO, &c, 1) > 0 && (c == 's' || c == 'S')) {
+                std::cout << "触发！进入 Strike 阶段" << std::endl;
+                return true;
+            }
+        }
+
+        cmd.q = q_ready;
+        if (!serial.sendRecv(&cmd, &data)) {
+            std::cerr << "Ready：保持通信失败" << std::endl;
+            return false;
+        }
+        usleep(kDt);
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Strike：纯加速击球，不在 strike 点减速
+//   段0 缓冲（30ms）：位置保持，消除抖动
+//   段1 加速（120ms）：三次多项式，cmd.q 小步递进到 q_strike
+//                      速度曲线：0 → 峰值（到达 q_strike 时速度最大）
+//                      减速由后续 ReturnToInit 在大弧度上完成
+//
+// 为什么不减速：
+//   - 在击球点施加减速力矩 = 主动抵消击球力，降低冲击速度
+//   - ReturnToInit 用 3s 缓慢归位，等效于大弧度随挥减速，安全且自然
+// ──────────────────────────────────────────────────────────────────────
+bool Strike(SerialPort& serial) {
+    MotorCmd cmd{};
+    MotorData data{};
+    initCmd(cmd, data);
+
+    if (!serial.sendRecv(&cmd, &data)) {
+        std::cerr << "Strike：读取起始位置失败" << std::endl;
+        return false;
+    }
+
+    const float q_ready  = data.q;
+    const float q_strike = q_ready + kStrikeOffset;  // ready - 9.4
+
+    std::cout << "[Strike] ready=" << q_ready
+              << " → strike=" << q_strike << std::endl;
+
+    // ── 段0：缓冲 30ms，位置保持 ─────────────────────────────────────
+    {
+        auto t0 = Clock::now();
+        while (std::chrono::duration<float>(Clock::now() - t0).count() < kT0Buffer) {
+            cmd.q   = q_ready;
+            cmd.dq  = 0.0f;
+            cmd.kp  = kStrikeKp;
+            cmd.kd  = kStrikeKd;
+            cmd.tau = 0.0f;
+            serial.sendRecv(&cmd, &data);
+            usleep(kDt);
+        }
+        std::cout << "[Strike] 缓冲完成，开始击球..." << std::endl;
+    }
+
+    // ── 段1：加速，三次多项式（起速0，终速最大）─────────────────────
+    // 三次多项式：q(0)=q_ready, dq(0)=0, q(T)=q_strike, dq(T)=dq_peak
+    // dq_peak 由位移和时间决定的最大值：取 1.5 倍平均速度
+    const float T  = kT1Accel;
+    const float D  = kStrikeOffset;
+    const float dq_peak = 1.5f * D / T;  // 终点速度 = 1.5 × 平均速度（三次曲线合理值）
+
+    const float a0 = q_ready;
+    const float a1 = 0.0f;
+    const float a2 = (3.0f*D - dq_peak*T) / (T*T);
+    const float a3 = (dq_peak*T - 2.0f*D) / (T*T*T);
+
+    {
+        auto t0 = Clock::now();
+        int cnt = 0;
+        while (true) {
+            float t = std::chrono::duration<float>(Clock::now() - t0).count();
+            if (t >= T) break;
+
+            float q_ref  = a0 + a1*t + a2*t*t + a3*t*t*t;
+            float dq_ref = a1 + 2.0f*a2*t + 3.0f*a3*t*t;
+            float ddq    = 2.0f*a2 + 6.0f*a3*t;
+
+            // 每步步长 = dq_ref × kDt，误差极小，kp 不超限
+            cmd.q   = q_ref;
+            cmd.dq  = dq_ref;
+            cmd.kp  = kStrikeKp;
+            cmd.kd  = kStrikeKd;
+            cmd.tau = (kStrikeOffset < 0 ? -1.0f : 1.0f) * kStrikeTau
+                      * (t / T);  // 前馈力矩随时间线性升，到终点时最大
+
+            if (!serial.sendRecv(&cmd, &data)) {
+                std::cerr << "Strike：通信失败" << std::endl;
+                return false;
+            }
+            if (++cnt % 10 == 0)
+                std::cout << "[Strike] t=" << t
+                          << " q_ref=" << q_ref  << " q_act=" << data.q
+                          << " dq_ref=" << dq_ref << " dq_act=" << data.dq
+                          << " ddq=" << ddq << std::endl;
+            usleep(kDt);
+        }
+    }
+
+    std::cout << "[Strike] 击球完成，实际位置: " << data.q
+              << " | 目标: " << q_strike
+              << " | 当前速度: " << data.dq << std::endl;
+    std::cout << "[Strike] 交由 ReturnToInit 随挥减速..." << std::endl;
+    return true;
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// ReturnToInit：从当前位置平滑回到 g_init_q
+// ──────────────────────────────────────────────────────────────────────
+bool ReturnToInit(SerialPort& serial) {
+    MotorCmd cmd{};
+    MotorData data{};
+    initCmd(cmd, data);
+
+    if (!serial.sendRecv(&cmd, &data)) {
+        std::cerr << "ReturnToInit：读取位置失败" << std::endl;
+        return false;
+    }
+
+    return smoothMove(serial, data.q, g_init_q, kReturnTime, 6.0f, 0.3f, "ReturnToInit");
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// main
+// ──────────────────────────────────────────────────────────────────────
+int main() {
+    SerialPort serial("/dev/ttyUSB3");
+
+    if (!Init_Motor(serial))    return -1;
+    if (!Ready(serial))         return -1;
+    if (!Strike(serial))        return -1;
+    if (!ReturnToInit(serial))  return -1;
+
+    std::cout << "发球完成，已回到初始位置 g_init_q=" << g_init_q << std::endl;
+    return 0;
+}
